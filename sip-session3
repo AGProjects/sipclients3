@@ -1165,17 +1165,21 @@ class OutgoingCallInitializer(object):
         application = SIPSessionApplication()
         self.playback_dir = application.playback_dir
         self.remote_identity = None
+        self.session = None
+        # Set when a media stream of an established session fails: the
+        # session is then torn down locally and must be redialed, even
+        # though its end looks like a local 'user request' to the SDK.
+        self.must_reconnect = False
 
         if video:
             self.streams.append(MediaStreamRegistry.VideoStream())
         if audio:
-            audio_stream = MediaStreamRegistry.AudioStream()
-            self.streams.append(audio_stream)
-            if self.play_file:
-                notification_center = NotificationCenter()
-                notification_center.add_observer(self, sender=audio_stream)
+            self.streams.append(MediaStreamRegistry.AudioStream())
         if chat:
             self.streams.append(MediaStreamRegistry.ChatStream())
+        notification_center = NotificationCenter()
+        for stream in self.streams:
+            notification_center.add_observer(self, sender=stream)
         self.wave_ringtone = None
 
     def start(self):
@@ -1277,6 +1281,7 @@ class OutgoingCallInitializer(object):
             return
         session = Session(self.account)
         session._load = self.load
+        self.session = session
         notification_center.add_observer(self, sender=session)
         # Log the SRTP key negotiation policy that will drive the outgoing
         # offer (opportunistic / sdes_optional / sdes_mandatory / zrtp /
@@ -1351,12 +1356,35 @@ class OutgoingCallInitializer(object):
 
         notification_center = NotificationCenter()
         notification_center.remove_observer(self, sender=session)
+        self._discard_stream_observers()
 
         if session.remote_identity.display_name:
             identity = '"%s" <%s>' % (session.remote_identity.display_name, identity)
 
-        if notification.data.originator == 'remote':
+        # Redial on anything but a deliberate local hangup (Ctrl-D,
+        # /hangup, auto-hangup, ...). A local end caused by a failed
+        # stream is not deliberate.
+        if self.must_reconnect or notification.data.originator == 'remote' or getattr(notification.data, 'end_reason', 'user request') != 'user request':
             self.reconnect(5)
+
+    def _discard_stream_observers(self):
+        notification_center = NotificationCenter()
+        for stream in self.streams:
+            notification_center.discard_observer(self, sender=stream)
+
+    def _NH_MediaStreamDidFail(self, notification):
+        if not self.auto_reconnect or self.must_reconnect:
+            return
+        session = self.session
+        if session is None or session.state in (None, 'terminating', 'terminated'):
+            # Not established yet: SIPSessionDidFail follows and redials.
+            return
+        self.must_reconnect = True
+        show_notice('%s stream failed, restarting session to %s' % (notification.sender.type.title(), self.target), bold=False)
+        try:
+            session.end()
+        except Exception as e:
+            show_notice('Ending session after stream failure failed: %s' % e)
 
     def _NH_SIPSessionDidStart(self, notification):
         notification_center = NotificationCenter()
@@ -1446,6 +1474,7 @@ class OutgoingCallInitializer(object):
         notification_center = NotificationCenter()
         session = notification.sender
         notification_center.remove_observer(self, sender=session)
+        self._discard_stream_observers()
         if self.playback_wave_player:
             SIPApplication.voice_audio_bridge.remove(self.playback_wave_player)
 
@@ -1466,7 +1495,9 @@ class OutgoingCallInitializer(object):
         else:
             show_notice('SIP session failed: %s (%s %s)' % (notification.data.failure_reason, code, notification.data.reason))
 
-        if notification.data.failure_reason != 'user request':
+        # Only a local cancel stops the redial; a remote rejection does not.
+        locally_cancelled = notification.data.failure_reason == 'user request' and getattr(notification.data, 'originator', 'local') == 'local'
+        if self.must_reconnect or not locally_cancelled:
             self.reconnect(15)
 
     def _remove_lock(self):
