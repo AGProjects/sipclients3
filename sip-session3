@@ -990,6 +990,7 @@ class MessageSession(object):
         cpim_imdn_events = None
         imdn_timestamp = None
         imdn_id = None
+        encrypted = False
         from_header = FromHeader.new(from_header)
         identity = '%s@%s' % (from_header.uri.user.decode(), from_header.uri.host.decode())
         sender_identity = from_header
@@ -2296,6 +2297,8 @@ class SIPSessionApplication(SIPApplication):
         self.received_private_key = None
         self.private_keys = {}
         self.public_keys = {}
+        # peers whose key import was already shown in this session
+        self.announced_public_keys = set()
         self.question = None
         self.pending_key_generate_account = None
 
@@ -2867,8 +2870,10 @@ class SIPSessionApplication(SIPApplication):
                     pass
                 else:
                     self.public_keys[uri] = public_key
-                    show_notice('PGP public key of %s imported from %s, key ID %s'
-                                % (uri, public_key_path, read_key_id(public_key_path)))
+                    if uri not in self.announced_public_keys:
+                        self.announced_public_keys.add(uri)
+                        show_notice('PGP public key of %s imported from %s, key ID %s'
+                                    % (uri, public_key_path, read_key_id(public_key_path)))
 
         return public_key
 
@@ -3288,10 +3293,11 @@ class SIPSessionApplication(SIPApplication):
             parsed_payload = None
             try:
                 parsed_payload = message_session.handle_incoming_message(data.from_header, content_type, data.body, call_id)
-                (content_type, content, identity, msg_id, encrypted, imdn_id, cpim_imdn_events, imdn_timestamp, sender_identity) = parsed_payload            
+                if parsed_payload is not None:
+                    # None means handled internally (e.g. an IMDN notification)
+                    (content_type, content, identity, msg_id, encrypted, imdn_id, cpim_imdn_events, imdn_timestamp, sender_identity) = parsed_payload
             except Exception as e:
-                pass
-                #show_notice('Parse exception from %s content_type %s, call_id %s: %s' % (data.from_header, content_type, call_id, str(e)))
+                show_notice('Parse exception from %s content_type %s, call_id %s: %s' % (data.from_header, content_type, call_id, str(e)))
 
             #show_notice("Parsed payload %s" % parsed_payload)
 
